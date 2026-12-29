@@ -8,8 +8,11 @@ import { getFirestore, FieldValue } from "firebase-admin/firestore";
 const PORTAL = "https://marchant-nakshinoor.netlify.app";
 const REGISTER = "Register as Merchant";
 const LOGIN = "Login / My status";
-const M = { list: "My products", add: "Add product", orders: "My orders", sales: "My sales", pause: "Pause shop", open: "Open shop" };
-const MENU = { keyboard: [[REGISTER, LOGIN], [M.list, M.add], [M.orders, M.sales], [M.pause, M.open]], resize_keyboard: true };
+const M = { list: "My products", add: "Add product", orders: "My orders", sales: "My sales", pause: "Pause shop", open: "Open shop", low: "Low stock" };
+const LOGOUT = "Logout";
+const GUEST = { keyboard: [[REGISTER, LOGIN]], resize_keyboard: true };
+const MENU = { keyboard: [[M.list, M.add], [M.orders, M.sales], [M.pause, M.open], [M.low], [LOGIN, LOGOUT]], resize_keyboard: true };
+const loggedIn = (m) => m && m.status === "active" && !m.botLoggedOut;
 const NONE = { remove_keyboard: true };
 const TEXT_STEPS = {
   shop: [2, 60, "owner", "Your name?"],
@@ -44,7 +47,9 @@ function normPhone(p) {
 }
 
 const status = (chat, m) =>
-  say(chat, `Shop: ${m.shopName}\nStatus: ${m.status || "pending"}\nPortal: ${PORTAL}`, MENU);
+  say(chat, `Shop: ${m.shopName}\nStatus: ${m.status || "pending"}\nPortal: ${PORTAL}` +
+    (m.status === "active" ? "" : "\nThe dashboard opens when your account is active."),
+    m.status === "active" ? MENU : GUEST);
 
 // Picks the largest Telegram photo size that fits the database limit.
 async function dataUrl(sizes, limit) {
@@ -64,8 +69,8 @@ const num = (t) => (/^\d+$/.test(t) ? Number(t) : NaN);
 
 async function approved(chat, uid) {
   const d = (await find("telegramId", uid))[0];
-  if (d && d.data().status === "approved") return { id: d.id, ...d.data() };
-  await say(chat, d ? "Your account is not approved." : `First tap ${LOGIN} or register.`, MENU);
+  if (d && loggedIn(d.data())) return { id: d.id, ...d.data() };
+  await say(chat, "Please log in with an active merchant account.", GUEST);
   return null;
 }
 
@@ -92,6 +97,14 @@ async function menu(chat, uid, text, ref) {
     await touchCatalog();
     return say(chat, text === M.pause ? "Shop paused. Customers cannot see your products." : "Shop is open.", MENU);
   }
+  if (text === M.low) {
+    const snap = await db.collection("products").where("merchantId", "==", me.id).get();
+    const low = snap.docs.filter((d) => Number(d.data().stock) <= 3).slice(0, 15);
+    if (!low.length) return say(chat, "All products have more than 3 in stock.", MENU);
+    for (const d of low)
+      await say(chat, `${d.data().name}: ${d.data().stock} left`, buttons([[["Change stock", `p:stock:${d.id}`]]]));
+    return;
+  }
   if (text === M.list) {
     const snap = await db.collection("products").where("merchantId", "==", me.id).get();
     if (snap.empty) return say(chat, "No products yet.", MENU);
@@ -107,7 +120,13 @@ async function menu(chat, uid, text, ref) {
   const all = await myOrders(me.id);
   if (text === M.sales) {
     const good = all.filter((o) => !stopped(o) && info(o, me.id).status !== "cancelled");
-    return say(chat, `Orders: ${good.length}\nSales (your items): ৳${good.reduce((a, o) => a + total(o, me.id), 0)}`, MENU);
+    const today = Math.floor((Date.now() / 1000 + 21600) / 86400) * 86400 - 21600; // midnight in Dhaka
+    const row = (label, from) => {
+      const o = good.filter((x) => (x.createdAt?.seconds || 0) >= from);
+      return `${label}: ${o.length} orders, ৳${o.reduce((a, x) => a + total(x, me.id), 0)}`;
+    };
+    return say(chat, [row("Today", today), row("Last 7 days", today - 6 * 86400),
+      row("Last 30 days", today - 29 * 86400), row("All time", 0)].join("\n"), MENU);
   }
   const list = all.filter((o) => !info(o, me.id).hidden).slice(0, 10);
   if (!list.length) return say(chat, "No orders yet.", MENU);
@@ -202,17 +221,28 @@ async function handle(msg) {
 
   if (text === "/start" || text === "/cancel") {
     await ref.delete();
-    return say(chat, "Welcome to Nakshi Noor merchants!", MENU);
+    const d = (await find("telegramId", uid))[0];
+    return say(chat, "Welcome to Nakshi Noor merchants!", loggedIn(d?.data()) ? MENU : GUEST);
+  }
+
+  if (text === LOGOUT) {
+    await ref.delete();
+    const d = (await find("telegramId", uid))[0];
+    if (d) await d.ref.update({ botLoggedOut: true });
+    return say(chat, "You are logged out.", GUEST);
   }
 
   if (Object.values(M).includes(text)) return menu(chat, uid, text, ref);
 
   if (text === REGISTER || text === LOGIN) {
     const mine = await find("telegramId", uid);
-    if (mine.length) return status(chat, mine[0].data());
+    if (mine.length) {
+      if (text === LOGIN) await mine[0].ref.update({ botLoggedOut: false });
+      return status(chat, { ...mine[0].data(), ...(text === LOGIN ? { botLoggedOut: false } : {}) });
+    }
     if (text === REGISTER) {
       const portal = (await db.doc("settings/merchantPortal").get()).data() || {};
-      if (portal.open === false) return say(chat, portal.message || "The merchant portal is closed now.", MENU);
+      if (portal.open === false) return say(chat, portal.message || "The merchant portal is closed now.", GUEST);
     }
     await ref.set({ step: "phone", mode: text === LOGIN ? "login" : "register" });
     return say(chat, "Tap the button to share your phone number.", {
@@ -221,7 +251,7 @@ async function handle(msg) {
   }
 
   const s = (await ref.get()).data();
-  if (!s) return say(chat, "Please choose from the menu.", MENU);
+  if (!s) return say(chat, "Please choose from the menu.", GUEST);
 
   if (s.step === "edit" || /^p(name|cat|price|stock|desc|photo)$/.test(s.step)) return product(msg, s, ref, text);
 
@@ -232,13 +262,13 @@ async function handle(msg) {
     if (!phone || s.mode === "login") {
       await ref.delete();
       if (found.length !== 1 || found[0].data().telegramId)
-        return say(chat, "I could not link an account. Register, or contact NakshiNoor.", MENU);
+        return say(chat, "I could not link an account. Register, or contact NakshiNoor.", GUEST);
       await found[0].ref.update({ telegramId: uid });
       return status(chat, found[0].data());
     }
     if (found.length) {
       await ref.delete();
-      return say(chat, `This number already has an account. Tap ${LOGIN}.`, MENU);
+      return say(chat, `This number already has an account. Tap ${LOGIN}.`, GUEST);
     }
     await ref.update({ step: "shop", phone });
     return say(chat, "Shop name?", NONE);
@@ -268,7 +298,7 @@ async function handle(msg) {
   const nid = await dataUrl(msg.photo, 700000);
   if ((await find("phone", s.phone)).length) {
     await ref.delete();
-    return say(chat, "This number already has an account.", MENU);
+    return say(chat, "This number already has an account.", GUEST);
   }
   let user;
   try {
@@ -280,7 +310,7 @@ async function handle(msg) {
   } catch (e) {
     if (e.code !== "auth/email-already-exists") throw e;
     await ref.delete();
-    return say(chat, "This number already has a login. Use the portal.", MENU);
+    return say(chat, "This number already has a login. Use the portal.", GUEST);
   }
   const createdAt = FieldValue.serverTimestamp();
   const batch = db.batch();
@@ -296,7 +326,7 @@ async function handle(msg) {
     await getAuth().deleteUser(user.uid);
     throw e;
   }
-  return say(chat, `Submitted. Waiting for approval.\nFor the website, open ${PORTAL}, tap Forgot password and set your password.`, MENU);
+  return say(chat, `Submitted. Waiting for approval.\nFor the website, open ${PORTAL}, tap Forgot password and set your password.`, GUEST);
 }
 
 export default async (req) => {
