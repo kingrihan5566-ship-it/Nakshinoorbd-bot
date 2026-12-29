@@ -8,10 +8,10 @@ import { getFirestore, FieldValue } from "firebase-admin/firestore";
 const PORTAL = "https://marchant-nakshinoor.netlify.app";
 const REGISTER = "Register as Merchant";
 const LOGIN = "Login / My status";
-const M = { list: "My products", add: "Add product", orders: "My orders", sales: "My sales", pause: "Pause shop", open: "Open shop", low: "Low stock" };
+const M = { list: "My products", add: "Add product", orders: "My orders", sales: "My sales", pause: "Pause shop", open: "Open shop", low: "Low stock", ship: "Orders to ship", account: "My account" };
 const LOGOUT = "Logout";
 const GUEST = { keyboard: [[REGISTER, LOGIN]], resize_keyboard: true };
-const MENU = { keyboard: [[M.list, M.add], [M.orders, M.sales], [M.pause, M.open], [M.low], [LOGIN, LOGOUT]], resize_keyboard: true };
+const MENU = { keyboard: [[M.list, M.add], [M.orders, M.sales], [M.pause, M.open], [M.low, M.ship], [M.account, LOGOUT]], resize_keyboard: true };
 const loggedIn = (m) => m && m.status === "active" && !m.botLoggedOut;
 const NONE = { remove_keyboard: true };
 const TEXT_STEPS = {
@@ -105,6 +105,7 @@ async function menu(chat, uid, text, ref) {
       await say(chat, `${d.data().name}: ${d.data().stock} left`, buttons([[["Change stock", `p:stock:${d.id}`]]]));
     return;
   }
+  if (text === M.account) return status(chat, me);
   if (text === M.list) {
     const snap = await db.collection("products").where("merchantId", "==", me.id).get();
     if (snap.empty) return say(chat, "No products yet.", MENU);
@@ -128,14 +129,15 @@ async function menu(chat, uid, text, ref) {
     return say(chat, [row("Today", today), row("Last 7 days", today - 6 * 86400),
       row("Last 30 days", today - 29 * 86400), row("All time", 0)].join("\n"), MENU);
   }
-  const list = all.filter((o) => !info(o, me.id).hidden).slice(0, 10);
+  const list = all.filter((o) => !info(o, me.id).hidden && (text !== M.ship ||
+    (!stopped(o) && !["shipped", "delivered", "cancelled"].includes(info(o, me.id).status)))).slice(0, 10);
   if (!list.length) return say(chat, "No orders yet.", MENU);
   for (const o of list) {
     const pay = o.method === "cod" ? "Cash on delivery" : o.paymentStatus === "paid" ? "Paid online" : "Online, NOT paid";
     const items = lines(o, me.id).map((l) => `${l.name}${l.size ? " (" + l.size + ")" : ""} x${l.qty}`).join("\n");
     await say(chat, `Order ${o.orderNo}\n${o.name}\n${o.phone}\n${o.address}\n${items}\nTotal: ৳${total(o, me.id)}\n${pay}\nStatus: ${stopped(o) ? o.status : info(o, me.id).status}`,
       stopped(o) ? undefined : buttons([[["Confirmed", `o:confirmed:${o.id}`], ["Shipped", `o:shipped:${o.id}`]],
-                                        [["Delivered", `o:delivered:${o.id}`], ["Cancelled", `o:cancelled:${o.id}`]]]));
+                                        [["Delivered", `o:delivered:${o.id}`], ["Cancel", `o:askcancel:${o.id}`]]]));
   }
 }
 
@@ -151,6 +153,8 @@ async function tap(q) {
     if (!d?.merchantIds?.includes(me.id) || stopped(d)) return say(chat, "This order cannot be changed.");
     if (action === "shipped" && d.method === "online" && d.paymentStatus !== "paid")
       return say(chat, "This online order is not paid yet. Use the portal if you still want to ship it.");
+    if (action === "askcancel")
+      return say(chat, `Cancel order ${d.orderNo}?`, buttons([[["Yes, cancel it", `o:cancelled:${id}`]]]));
     const old = info(d, me.id);
     await ref.update({ [`mInfo.${me.id}`]: { ...old, status: action } });
     return say(chat, `Order ${d.orderNo}: ${action}`);
